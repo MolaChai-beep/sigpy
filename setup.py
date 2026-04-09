@@ -1,6 +1,12 @@
 import sys
+from pathlib import Path
 from setuptools import setup, find_packages
-from sigpy.version import __version__  # noqa
+
+
+version_ns = {}
+version_path = Path(__file__).resolve().parent / "sigpy" / "version.py"
+exec(version_path.read_text(encoding="utf-8"), version_ns)
+__version__ = version_ns["__version__"]
 
 if sys.version_info < (3, 6):
     sys.exit('Sorry, Python < 3.6 is not supported')

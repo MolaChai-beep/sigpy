@@ -423,6 +423,8 @@ class EspiritCalib(sp.app.App):
         Magnetic Resonance in Medicine, 71:990-1001 (2014)
 
     """
+    
+    #thresh = 0.02 
     def __init__(self, ksp, calib_width=24,
                  thresh=0.02, kernel_width=6, crop=0.95,
                  max_iter=100, device=sp.cpu_device,
@@ -720,6 +722,7 @@ class HighDimensionalRecon(sp.app.LinearLeastSquares):
 
             B = sp.linop.Identity(ishape)
 
+        print('>>> ishape : ', ishape)
 
         #### case 2. echo phase modeling
         if phase_echo is not None:
@@ -732,6 +735,7 @@ class HighDimensionalRecon(sp.app.LinearLeastSquares):
 
             P = sp.linop.Identity(B.oshape)
 
+        print('>>> B.oshape : ', B.oshape)
 
         #### parallel imaging modeling
 
@@ -739,7 +743,9 @@ class HighDimensionalRecon(sp.app.LinearLeastSquares):
         assert(y.shape[DIM_COIL] == mps.shape[DIM_COIL])
 
         S = sp.linop.Multiply(P.oshape, mps)
+        #S = sp.linop.Identity(P.oshape) # for debuggin
 
+        print('>>> P.oshape : ', P.oshape)
 
         # FFT
         if coord is None:
@@ -749,6 +755,8 @@ class HighDimensionalRecon(sp.app.LinearLeastSquares):
         else:
             F = sp.linop.HDNUFFT(S.oshape, coord)
 
+        
+        print('>>> S.oshape : ', S.oshape)
 
         # SMS
         if phase_sms is not None:
@@ -764,6 +772,7 @@ class HighDimensionalRecon(sp.app.LinearLeastSquares):
 
             M = sp.linop.Identity(F.oshape)
 
+        print('>>> F.oshape : ', F.oshape)
 
         # compute k-space sampling mask
         if weights is None:
@@ -773,10 +782,12 @@ class HighDimensionalRecon(sp.app.LinearLeastSquares):
 
         W = sp.linop.Multiply(M.oshape, weights**0.5)
 
+        print('>>> M.oshape : ', M.oshape)
 
         #### chain models
         A = W * M * F * S * P * B
 
+        print('>>> A.oshape : ', A.oshape)
 
         # %% scale y
         if scale == 0:
@@ -791,6 +802,247 @@ class HighDimensionalRecon(sp.app.LinearLeastSquares):
                 x_p90 = abs(x1[int(len(x1) * 0.9)])
                 x_max = abs(x1[-1])
                 if (x_max - x_p90) < 2 * (x_p90 - x_med):
+                    scale = x_p90
+                else:
+                    scale = x_max
+
+        # print('scale: ' + str(scale))
+        y /= scale
+
+
+        # %% initialization
+        if x is not None:
+            x = sp.to_device(x, device=device)
+
+
+        # %% regularization
+        trafos, proxg, g, strength = _get_regularization(
+            A.ishape, regu=regu, lamda=lamda,
+            regu_kspace=regu_kspace, regu_axes=regu_axes,
+            blk_shape=blk_shape, blk_strides=blk_strides,
+            normalization=normalization,
+            thresh=thresh, deep_model=deep_model,
+            ro_extend_fold=ro_extend_fold)
+
+        if solver == 'ADMM':
+            show_pbar = False
+
+        super().__init__(A, y, x=x, lamda=strength,
+                         G=trafos, proxg=proxg, g=g, scale=scale,
+                         max_iter=max_iter, solver=solver,
+                         show_pbar=show_pbar, **kwargs)
+
+
+    def _check_two_shape(self, ref_shape, dst_shape):
+        for i1, i2 in zip(ref_shape, dst_shape):
+            if (i1 != i2):
+                raise ValueError('shape mismatch for ref {ref}, got {dst}'.format(
+                    ref=ref_shape, dst=dst_shape))
+
+
+
+class HighDimensionalRecon3D(sp.app.LinearLeastSquares):
+    """High-Dimensional MRI Reconstruction.
+
+    Considers the problem
+
+    .. math::
+        \min_x \frac{1}{2} \| P F S M x - y \|_2^2 +
+        \frac{\lambda}{2} R(x)
+
+    where P is the sampling operator,
+    F is the Fourier transform operator,
+    S is the SENSE operator (multiplication with coil sensitivity maps),
+    M is the modeling operator, which can be
+        - subspace matrix,
+        - phase matrix,
+        - etc.
+    x is the subspace coefficient maps, and
+    y is the k-space measurements.
+
+    R(x) is the regularization term.
+        (1) TIK: Tikhonov L2.
+                    R(x) = \| x \|_2^2
+        (2) LLR: Locally Low Rank.
+                    R(x) = \| G(x) \|_1,
+            where G is the transformation function.
+        (3) SLR: Structured Low Rank.
+        (4) TV: total variation.
+
+    Args:
+        y (array): measured k-space data.
+        mps (array): coil sensitivity maps.
+
+    Author:
+        Zhengguo Tan <zhengguo.tan@gmail.com>
+
+    References:
+        * Lustig M, Donoho DL, Pauly JM.
+          Sparse MRI: The application of compressed sensing for rapid MRI.
+          Magn Reson Med 2007;58:1182-1195.
+
+        * Block KT, Uecker M, Frahm J.
+          Undersampled radial MRI with multiple coils.
+          Iterative image reconstruction using a total variation constraint.
+          Magn Reson Med 2007;57:1086-1098.
+
+        * Lustig M, Donoho DL, Santos JM, Pauly JM.
+          Compressed sensing MRI.
+          IEEE Signal Process Mag 2008;25:72-82.
+    """
+    def __init__(self, y, mps, lamda=0,
+                 weights=None, coord=None,
+                 basis=None,
+                 phase_echo=None, combine_echo=True,
+                 phase_sms=None,
+                 scale=0, regu='TIK', regu_kspace=False,
+                 regu_axes=[-2, -1], x=None,
+                 blk_shape=(8, 8), blk_strides=(8, 8),
+                 normalization=False,
+                 deep_model=None,
+                 thresh='soft', max_iter=50,
+                 ro_extend_fold=1, solver=None,
+                 device=sp.cpu_device, show_pbar=True,
+                 **kwargs):
+
+        # k-space data in accordance with sigpy/mri/dims.py
+        Ntime, Necho, Ncoil = y.shape[:-3]
+        Nz, Ny, Nx = mps.shape[-3:]
+
+        #assert(1 == Nz)  # deal with collapsed y even for SMS
+
+        if phase_sms is not None:
+            MB = phase_sms.shape[DIM_Z]
+        else:
+            MB = 1
+
+        # start to construct image shape
+        #img_shape = [1] + [MB] + [Nz] + [Ny] + [Nx]
+        img_shape = [MB] + [Nz] + [Ny] + [Nx]
+
+
+        # %% construct MRI forward model
+
+        #### case 1. subspace modeling
+        if basis is not None:
+
+            Ncontrast, Ncoef = basis.shape
+            assert(Ncontrast == Ntime * Necho)
+
+            ishape = [Ncoef] + [1] + img_shape
+
+            sub_ishape = [Ncoef] + [np.prod(ishape[1:])]
+            sub_oshape = [Ntime] + [Necho] + img_shape
+
+            B1 = sp.linop.Reshape(sub_ishape, ishape)
+            B2 = sp.linop.MatMul(B1.oshape, basis)
+            B3 = sp.linop.Reshape(sub_oshape, B2.oshape)
+
+            B = B3 * B2 * B1
+
+        else:
+
+            if combine_echo is True:
+
+                assert(phase_echo is not None)
+                ishape = [Ntime] + [1] + img_shape
+
+            else:
+
+                ishape = [Ntime] + [Necho] + img_shape
+
+            B = sp.linop.Identity(ishape)
+
+        print('>>> ishape : ', ishape)
+        
+        #### case 2. echo phase modeling
+        if phase_echo is not None:
+
+            self._check_two_shape([Ntime] + [Necho] + img_shape, phase_echo.shape)
+
+            P = sp.linop.Multiply(B.oshape, phase_echo)
+
+        else:
+
+            P = sp.linop.Identity(B.oshape)
+
+        print('>>> B.oshape : ', B.oshape)
+
+        #### parallel imaging modeling
+
+        # only one set of coil sensitivity maps for all images
+        assert(y.shape[DIM_COIL] == mps.shape[DIM_COIL])
+
+        S = sp.linop.Multiply(P.oshape, mps)
+
+        print('>>> P.oshape : ', P.oshape)
+
+        # FFT
+        if coord is None:
+            self._check_two_shape(list(y.shape[DIM_Y:]), mps.shape[DIM_Y:])
+            F = sp.linop.FFT(S.oshape, axes=range(-2, 0))
+
+        else:
+            F = sp.linop.HDNUFFT3D(S.oshape, coord)
+            #F = sp.linop.NUFFT(S.oshape, coord)
+
+        print('>>> S.oshape : ', S.oshape)
+
+        # SMS
+        if phase_sms is not None:
+
+            self._check_two_shape(list(phase_sms.shape), mps.shape[DIM_Z:])
+
+            PHI = sp.linop.Multiply(F.oshape, phase_sms)
+            SUM = sp.linop.Sum(PHI.oshape, axes=(DIM_Z, ), keepdims=True)
+
+            M = SUM * PHI
+
+        else:
+
+            M = sp.linop.Identity(F.oshape)
+
+        print('>>> F.oshape : ', F.oshape)
+
+        # W is to use only none-zero k-space data (W = 1 for all none-zeros)
+        if weights is None:
+            weights = _estimate_weights(y, weights, coord, coil_dim=DIM_COIL)
+
+        #print('*>>> weights shape : ', weights.shape)
+        #print('*>>> y shape : ', y.shape)
+        #y = y * weights**0.5
+        #y = y.astype(np.complex64)       
+        y = sp.to_device(y * weights**0.5, device=device)
+        #print('>>> y.dtype : ', y.dtype)
+        
+        W = sp.linop.Multiply(M.oshape, weights**0.5)
+        
+        
+        #y = sp.to_device(y, device=device)
+        #W = sp.linop.Identity(M.oshape)
+
+        print('>>> M.oshape : ', M.oshape)
+
+        #### chain models
+        A = W * M * F * S * P * B
+
+        print('>>> A.oshape : ', A.oshape)
+        
+        print('>>> device : ', device)
+
+        # %% scale y
+        if scale == 0:
+            device = sp.get_device(y)
+            xp = device.xp
+            with device:
+                x0 = A.H(y)
+                x1 = np.linalg.norm(x0, axis=0)
+                x2 = np.linalg.norm(x1, axis=0)
+                x1 = xp.sort(x2.flatten())
+                x_med = abs(x1[len(x1)//2])
+                x_p90 = abs(x1[int(len(x1) * 0.9)])
+                x_max = abs(x1[-1])
+                if (x_max - x_p90) > 2 * (x_p90 - x_med):  # Gene changed to >
                     scale = x_p90
                 else:
                     scale = x_max
